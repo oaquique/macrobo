@@ -139,6 +139,8 @@ enum ParallelWalker {
         /// Relative path from the walk root ("" for the root itself, else "/a/b")
         let relativePath: String
         let context: Context
+        /// The directory itself, as it was when listed
+        var info: stat? = nil
     }
 
     /// One entry of a listed directory, with its prefetched resource values
@@ -160,33 +162,13 @@ enum ParallelWalker {
         root: URL,
         rootContext: Context,
         keys: [URLResourceKey],
-        skipHidden: Bool,
         workers: Int = 16,
         unreadable: @escaping (Directory<Context>, Error) -> Void = { _, _ in },
         visit: @escaping (Directory<Context>, [Entry]) -> [Directory<Context>]
     ) throws {
-        var options: FileManager.DirectoryEnumerationOptions = []
-        if skipHidden { options.insert(.skipsHiddenFiles) }
-        let keySet = Set(keys)
-
-        func list(_ dir: Directory<Context>) throws -> [Entry] {
-            let urls = try FileManager.default.contentsOfDirectory(
-                at: dir.url, includingPropertiesForKeys: keys, options: options
-            )
-            return urls.map { url in
-                let name = url.lastPathComponent
-                return Entry(
-                    url: url,
-                    name: name,
-                    relativePath: dir.relativePath + "/" + name,
-                    values: try? url.resourceValues(forKeys: keySet)
-                )
-            }
-        }
-
         // The root is listed up front so that an unreadable root is an error, not a skip
-        let rootDir = Directory(url: root, relativePath: "", context: rootContext)
-        let rootEntries = try list(rootDir)
+        var rootDir = Directory(url: root, relativePath: "", context: rootContext)
+        let rootEntries = try list(&rootDir, keys: keys)
         let queue = WorkQueue<Directory<Context>>()
         queue.push(visit(rootDir, rootEntries))
 
@@ -195,8 +177,10 @@ enum ParallelWalker {
             group.enter()
             let thread = Thread {
                 while let dir = queue.pop() {
+                    var dir = dir
                     do {
-                        queue.push(visit(dir, try list(dir)))
+                        let entries = try list(&dir, keys: keys)
+                        queue.push(visit(dir, entries))
                     } catch {
                         unreadable(dir, error)
                     }
@@ -207,6 +191,73 @@ enum ParallelWalker {
             thread.start()
         }
         group.wait()
+    }
+
+    /// The entries of one directory
+    static func list<Context>(_ dir: inout Directory<Context>, keys: [URLResourceKey]) throws -> [Entry] {
+        let keySet = Set(keys)
+        var urls = try FileManager.default.contentsOfDirectory(at: dir.url, includingPropertiesForKeys: keys)
+        var info = stat()
+        dir.info = dir.url.withUnsafeFileSystemRepresentation { stat($0!, &info) } == 0 ? info : nil
+        if !(dir.info.map { isComplete(urls.count, of: $0, at: dir.url) } ?? false) {
+            urls += try dotUnderscoreFiles(in: dir.url, beside: urls)
+        }
+        return urls.map { url in
+            let name = url.lastPathComponent
+            return Entry(
+                url: url,
+                name: name,
+                relativePath: dir.relativePath + "/" + name,
+                values: try? url.resourceValues(forKeys: keySet)
+            )
+        }
+    }
+
+    private static let countingDisks = NSCache<NSNumber, NSNumber>()
+
+    /// APFS and HFS+ keep a folder's number of entries in its link count: a listing that has
+    /// them all left no "._" file out, and the folder needn't be read a second time
+    private static func isComplete(_ listed: Int, of folder: stat, at url: URL) -> Bool {
+        guard Int(folder.st_nlink) == listed + 2 else { return false }
+        let disk = NSNumber(value: folder.st_dev)
+        if let known = countingDisks.object(forKey: disk) { return known.boolValue }
+        let counts = ["apfs", "hfs"].contains(VolumeInfo.fileSystemType(of: url.path))
+        countingDisks.setObject(NSNumber(value: counts), forKey: disk)
+        return counts
+    }
+
+    /// The "._" entries of a folder, which Foundation's listing leaves out. On a disk that keeps
+    /// the attributes of "x" in "._x", that disk's own file stays out: it goes wherever x goes.
+    private static func dotUnderscoreFiles(in folder: URL, beside listed: [URL]) throws -> [URL] {
+        guard let stream = folder.withUnsafeFileSystemRepresentation({ opendir($0!) }) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { closedir(stream) }
+        var names: [String] = []
+        errno = 0
+        while let entry = readdir(stream) {
+            // Bytes first: making a String of every name slows large folders
+            guard entry.pointee.d_name.0 == 0x2E, entry.pointee.d_name.1 == 0x5F else { continue }
+            var raw = entry.pointee.d_name
+            names.append(withUnsafeBytes(of: &raw) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) })
+        }
+        guard errno == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard !names.isEmpty else { return [] }
+
+        // Foundation hides only "._" files: it has already listed "._" folders, links and pipes
+        let seen = Set(listed.map { Array($0.lastPathComponent.utf8) })
+        // Such a disk takes "._Foo" for foo's attributes, as it takes the two names for one
+        let matching = VolumeInfo.storesAttributes(folder.path) ? nil : NameMatching.of(folder.path)
+        let beside = matching.map { matching in Set((listed.map(\.lastPathComponent) + names).map(matching.key)) } ?? []
+        let prefix = folder.withUnsafeFileSystemRepresentation { String(cString: $0!) } + "/"
+        return names.compactMap { name in
+            guard !seen.contains(Array(name.utf8)) else { return nil }
+            // From the bytes: appendingPathComponent decomposes accented names
+            let bytes = Array((prefix + name).utf8)
+            let url = CFURLCreateFromFileSystemRepresentation(nil, bytes, bytes.count, false)! as URL
+            if let matching, beside.contains(matching.key(String(name.dropFirst(2)))), FileOperations.isAttributeFile(url.path) { return nil }
+            return url
+        }
     }
 }
 

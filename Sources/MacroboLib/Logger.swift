@@ -1,5 +1,19 @@
 import Foundation
 
+/// A name or path as text on one line: a line break or a terminal code in it would forge lines of
+/// output or act on the terminal
+func shown(_ text: String) -> String {
+    text.unicodeScalars.reduce(into: "") { out, scalar in
+        if scalar == "\n" {
+            out += "\\n"
+        } else if scalar.properties.generalCategory == .control {
+            out += String(format: "\\x%02x", scalar.value)
+        } else {
+            out.unicodeScalars.append(scalar)
+        }
+    }
+}
+
 /// Logger for file and console output
 public actor Logger {
     private let logFile: URL?
@@ -32,7 +46,7 @@ public actor Logger {
     public init(logFile: URL? = nil, append: Bool = false, verbose: Bool = false, quiet: Bool = false) {
         self.logFile = logFile
         self.appendMode = append
-        self.verbose = verbose
+        self.verbose = verbose && !quiet
         self.quiet = quiet
     }
 
@@ -46,15 +60,21 @@ public actor Logger {
     func open() throws {
         guard let logFile = logFile else { return }
 
-        let fm = FileManager.default
-
-        if appendMode && fm.fileExists(atPath: logFile.path) {
-            fileHandle = try FileHandle(forWritingTo: logFile)
-            fileHandle?.seekToEndOfFile()
-        } else {
-            fm.createFile(atPath: logFile.path, contents: nil)
-            fileHandle = try FileHandle(forWritingTo: logFile)
+        // Only a macrobo log (or an empty file, or a device) may be overwritten
+        var info = stat()
+        if !appendMode, stat(logFile.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
+           !logFile.path.hasPrefix("/dev/"), !Self.isLog(logFile) {
+            throw MacroboError.refused("Can't use \(logFile.path) as the log: it isn't a macrobo log, "
+                + "and it would be overwritten. Use --log-append or another name.")
         }
+
+        // O_APPEND works on pipes and shared logs; O_NONBLOCK fails a pipe nothing reads
+        let fd = Darwin.open(logFile.path, O_WRONLY | O_CREAT | O_NONBLOCK | (appendMode ? O_APPEND : O_TRUNC), 0o666)
+        guard fd >= 0 else {
+            throw MacroboError.refused("Can't use \(logFile.path) as the log: \(String(cString: strerror(errno)))")
+        }
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
+        fileHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 
         // Write header
         let header = """
@@ -64,6 +84,13 @@ public actor Logger {
 
             """
         writeToFile(header)
+    }
+
+    private static func isLog(_ file: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        let start = String(decoding: (try? handle.read(upToCount: 200)) ?? Data(), as: UTF8.self)
+        return start.hasPrefix("----") && start.contains("\nmacrobo - Started at ")
     }
 
     /// Closes the log file
@@ -83,6 +110,7 @@ public actor Logger {
 
     /// Logs an info message
     func info(_ message: String) {
+        let message = shown(message)
         if !quiet {
             print(message)
         }
@@ -91,6 +119,7 @@ public actor Logger {
 
     /// Logs a verbose message (only if verbose mode is enabled)
     func debug(_ message: String) {
+        let message = shown(message)
         if verbose {
             print("  \(message)")
         }
@@ -99,7 +128,7 @@ public actor Logger {
 
     /// Logs an error message
     func error(_ message: String) {
-        let errorMessage = "ERROR: \(message)"
+        let errorMessage = "ERROR: \(shown(message))"
         if suppressConsoleErrors {
             bufferedErrors.append(errorMessage)
         } else {
@@ -125,7 +154,7 @@ public actor Logger {
 
     /// Logs a warning message
     func warning(_ message: String) {
-        let warningMessage = "WARNING: \(message)"
+        let warningMessage = "WARNING: \(shown(message))"
         if !quiet {
             print(warningMessage)
         }
@@ -139,7 +168,7 @@ public actor Logger {
         let percent = totalBytes > 0 ? Int(Double(currentBytes) / Double(totalBytes) * 100) : 0
         let currentStr = formatBytes(currentBytes)
         let totalStr = formatBytes(totalBytes)
-        let displayName = formatTruncate(fileName, maxWidth: 30)
+        let displayName = formatTruncate(shown(fileName), maxWidth: 30)
 
         // Build mini progress bar (15 chars)
         let barWidth = 15
@@ -169,14 +198,14 @@ public actor Logger {
             processedFiles += 1
             clearProgressLine()
             let sizeStr = formatBytes(bytes)
-            let fileName = source.lastPathComponent
+            let fileName = shown(source.lastPathComponent)
             // Format: "  COPY: filename (size) [n/total]"
             let progress = totalFiles > 0 ? " [\(processedFiles)/\(totalFiles)]" : ""
             // The screen (--verbose) gets the short line; the log gets one full line per file
             if verbose {
                 print("  COPY: \(formatTruncate(fileName, maxWidth: 35)) (\(sizeStr))\(progress)")
             }
-            writeToFile("  COPY: \(fileName) -> \(dest.path) (\(sizeStr))\(progress)")
+            writeToFile("  COPY: \(fileName) -> \(shown(dest.path)) (\(sizeStr))\(progress)")
         case .skipped(let source, let reason, _):
             processedFiles += 1
             let progress = totalFiles > 0 ? " [\(processedFiles)/\(totalFiles)]" : ""
@@ -189,8 +218,11 @@ public actor Logger {
             clearProgressLine()
             self.error(CopyResult.failureText(path: path.path, error: error))
         case .directoryCreated(let path):
-            let msg = "MKDIR: \(formatTruncate(path.path, maxWidth: 50))"
-            debug(msg)
+            // Short on the screen, the whole path in the log
+            if verbose {
+                print("  MKDIR: \(formatTruncate(shown(path.path), maxWidth: 50))")
+            }
+            writeToFile("  MKDIR: \(shown(path.path))")
         case .directoryDeleted(let path):
             debug("RMDIR: \(path.path)")
         }
@@ -207,7 +239,7 @@ public actor Logger {
 
     /// Writes a line to the log file only (never to the terminal)
     func writeLogOnly(_ message: String) {
-        writeToFile(message)
+        writeToFile(shown(message))
     }
 
     private func writeToFile(_ message: String) {

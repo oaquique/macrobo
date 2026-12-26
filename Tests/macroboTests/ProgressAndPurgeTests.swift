@@ -291,7 +291,7 @@ final class ProgressAndPurgeTests: XCTestCase {
         XCTAssertEqual(result.filesCopied, 1)
         XCTAssertTrue(exists(".env", in: dstDir), "exists in the source, so a mirror keeps it")
         XCTAssertEqual(try String(contentsOf: dstDir.appendingPathComponent(".env"), encoding: .utf8), "older copy")
-        XCTAssertFalse(exists(".stale", in: dstDir))
+        XCTAssertTrue(exists(".stale", in: dstDir), "what --skip-hidden leaves out is left alone")
     }
 
     // MARK: - Errors
@@ -309,9 +309,9 @@ final class ProgressAndPurgeTests: XCTestCase {
     }
 
     func testNetworkShareHint() {
-        let error = MacroboError.cannotOpen(role: "destination", path: "/Volumes/CodeProjects", reason: "Permission denied", networkType: "nfs")
+        let error = MacroboError.cannotOpen(role: "destination", path: "/Volumes/Projects", reason: "Permission denied", networkType: "nfs")
         XCTAssertEqual(error.localizedDescription, """
-            Can't open the destination /Volumes/CodeProjects: Permission denied
+            Can't open the destination /Volumes/Projects: Permission denied
             It's on a network share (nfs). If the server was just updated or restarted,
             remount the share and try again.
             """)
@@ -487,5 +487,337 @@ final class ProgressAndPurgeTests: XCTestCase {
         let result = try await run(options)
         XCTAssertTrue(exists("empty/nested", in: dstDir))
         XCTAssertEqual(result.directoriesCreated, 2)
+    }
+
+    func testAttributeFileOfAnAttributeFileIsLeftAlone() async throws {
+        guard let disks = ProcessInfo.processInfo.environment["MACROBO_DISKS"],
+              fm.fileExists(atPath: disks + "/mnt_fat") else { throw XCTSkip("no test disk") }
+        let lock = open(disks + ".lock", O_RDWR | O_CREAT | O_EXLOCK, 0o600)
+        defer { close(lock) }
+        let fat = URL(fileURLWithPath: disks + "/mnt_fat/pp-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: fat) }
+        createFile("k", in: srcDir)
+        createFile("k", in: fat)
+        createFile("._y", in: srcDir, content: "ordinary")
+        createFile("._y", in: fat, content: "ordinary")
+        createFile("._._y", in: fat, content: "\u{0}\u{5}\u{16}\u{7}the disk's own")
+        var options = CopyOptions(source: srcDir, destination: fat)
+        options.mirror = true
+        let result = try await run(options)
+        XCTAssertEqual(result.filesDeleted, 0)
+        XCTAssertTrue(exists("._._y", in: fat))
+    }
+
+    /// A test disk, locked, with a folder of this test's own
+    private func fat(_ body: (URL) async throws -> Void) async throws {
+        guard let disks = ProcessInfo.processInfo.environment["MACROBO_DISKS"],
+              fm.fileExists(atPath: disks + "/mnt_fat") else { throw XCTSkip("no test disk") }
+        let lock = open(disks + ".lock", O_RDWR | O_CREAT | O_EXLOCK, 0o600)
+        defer { close(lock) }
+        let dir = URL(fileURLWithPath: disks + "/mnt_fat/pp-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: dir) }
+        try await body(dir)
+    }
+
+    func testAttributesUnderOtherCapitalsAreNotAnExtra() async throws {
+        try await fat { dir in
+            createFile("foo", in: srcDir)
+            createFile("foo", in: dir)
+            createFile("._Foo", in: dir, content: "\u{0}\u{5}\u{16}\u{7}foo's attributes")
+            var options = CopyOptions(source: srcDir, destination: dir)
+            options.mirror = true
+            let result = try await run(options)
+            XCTAssertEqual(result.filesDeleted, 0)
+        }
+    }
+
+    func testMoveFromAttributeDiskKeepsOrdinaryNeighbors() async throws {
+        try await fat { dir in
+            for i in 0..<60 {
+                createFile("x\(i)", in: dir, content: "x\(i)")
+                createFile("._x\(i)", in: dir, content: "own \(i)")
+            }
+            var options = CopyOptions(source: dir, destination: dstDir)
+            options.moveAll = true
+            options.verify = true
+            let result = try await run(options)
+            XCTAssertEqual(result.filesFailed, 0)
+            for i in 0..<60 {
+                XCTAssertEqual(try? String(contentsOf: dstDir.appendingPathComponent("._x\(i)"), encoding: .utf8), "own \(i)")
+                XCTAssertEqual(try? String(contentsOf: dstDir.appendingPathComponent("x\(i)"), encoding: .utf8), "x\(i)")
+            }
+        }
+    }
+
+    func testMoveOntoAttributeDiskKeepsAnOrdinaryNeighbor() async throws {
+        try await fat { dir in
+            createFile("a", in: srcDir)
+            createFile("._a", in: srcDir, content: "mine")
+            var options = CopyOptions(source: srcDir, destination: dir)
+            options.moveFiles = true
+            let result = try await run(options)
+            XCTAssertEqual(result.nameClashes.map(\.path), ["/._a"])
+            XCTAssertTrue(exists("._a", in: srcDir) && exists("a", in: srcDir))
+        }
+    }
+
+    func testFolderListingGivesSameVerdicts() async throws {
+        let fm = FileManager.default
+        let names = ["same", "newer", "size", "missing", "Capitals", "e\u{301}", "\u{FC}", "link", "dangling", "folder", "sub"]
+            + (0..<20).map { "f\($0)" }
+        var files: [FileInfo] = []
+        let past = Date(timeIntervalSince1970: 1_700_000_000.123456)
+        for dir in ["", "/open", "/noread", "/nosearch", "/gone"] {
+            for name in names {
+                createFile(dir + "/" + name, in: srcDir)
+                try fm.setAttributes([.modificationDate: past], ofItemAtPath: srcDir.path + dir + "/" + name)
+                let url = URL(fileURLWithPath: srcDir.path + dir + "/" + name)
+                files.append(FileInfo(url: url, size: 12, relativePath: dir + "/" + name,
+                                      modificationDate: try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate))
+                let target = dstDir.path + dir + "/" + name
+                switch name {
+                case "missing": continue
+                case "link": try fm.createDirectory(atPath: dstDir.path + dir, withIntermediateDirectories: true)
+                    try fm.createSymbolicLink(atPath: target, withDestinationPath: url.path)
+                case "dangling": try fm.createSymbolicLink(atPath: target, withDestinationPath: "nowhere")
+                case "folder": try fm.createDirectory(atPath: target, withIntermediateDirectories: true)
+                default:
+                    createFile(dir + "/" + (name == "Capitals" ? "capitals" : name), in: dstDir, content: name == "size" ? "x" : "test content")
+                    let date = name == "newer" ? past.addingTimeInterval(100) : past
+                    try fm.setAttributes([.modificationDate: date], ofItemAtPath: dstDir.path + dir + "/" + (name == "Capitals" ? "capitals" : name))
+                }
+            }
+        }
+        try fm.removeItem(atPath: dstDir.path + "/gone")
+        let modes = ["/noread": 0o300, "/nosearch": 0o600]
+        for (dir, mode) in modes { chmod(dstDir.path + dir, mode_t(mode)) }
+        defer { for dir in modes.keys { chmod(dstDir.path + dir, 0o755) } }
+        for older in [false, true] {
+            let settings = CompareSettings(includeSame: false, checksum: false, excludeOlder: older)
+            let listed = await DestinationComparator.compareAll(files, destinationBase: dstDir.path, settings: settings, counter: ScanCounter())
+            let single = await DestinationComparator.compareAll(files, destinationBase: dstDir.path, settings: settings, listedFolderSize: .max, counter: ScanCounter())
+            XCTAssertEqual(listed, single)
+            XCTAssertTrue(single.contains(.skip) && single.contains(.copy))
+        }
+    }
+
+    private func purge(threads: Int = 8) async throws -> CopyResult {
+        var options = CopyOptions(source: srcDir, destination: dstDir)
+        options.purge = true
+        options.allowMassDelete = true
+        options.threadCount = threads
+        options.retryCount = 0
+        return try await CopyEngine(options: options, logger: Logger(quiet: true), progress: ProgressReporter(quiet: true)).run()
+    }
+
+    func testParallelDeleteCountsOnce() async throws {
+        createFile("keep", in: srcDir)
+        for i in 0..<100 { createFile("old/f\(i)", in: dstDir) }
+        for i in 0..<40 { createFile("old/sub\(i % 3)/g\(i)", in: dstDir) }
+        let result = try await purge()
+        XCTAssertEqual([result.filesDeleted, result.directoriesDeleted, result.filesFailed], [140, 4, 0])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dstDir.path + "/old"))
+    }
+
+    func testParallelDeleteNeverFollowsLinks() async throws {
+        let outside = srcDir.deletingLastPathComponent().appendingPathComponent("outside")
+        createFile("victim", in: outside)
+        createFile("keep", in: srcDir)
+        createFile("old/a", in: dstDir)
+        try FileManager.default.createSymbolicLink(atPath: dstDir.path + "/old/way", withDestinationPath: outside.path)
+        try FileManager.default.createSymbolicLink(atPath: dstDir.path + "/old/file", withDestinationPath: outside.path + "/victim")
+        let result = try await purge()
+        XCTAssertEqual(result.filesFailed, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dstDir.path + "/old"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path + "/victim"))
+    }
+
+    func testParallelDeleteKeepsFailuresAndLogOrder() async throws {
+        createFile("keep", in: srcDir)
+        for name in ["old/a", "old/locked", "old/z"] { createFile(name, in: dstDir) }
+        chflags(dstDir.path + "/old/locked", UInt32(UF_IMMUTABLE))
+        defer { chflags(dstDir.path + "/old/locked", 0) }
+        let failed = try await purge()
+        // How far the removal got before the locked file is the system's order; the count must match the disk
+        let gone = ["a", "z"].filter { !FileManager.default.fileExists(atPath: dstDir.path + "/old/" + $0) }.count
+        XCTAssertEqual([failed.filesDeleted, failed.filesFailed], [gone, 1])
+        chflags(dstDir.path + "/old/locked", 0)
+        createFile("old/b", in: dstDir)
+        createFile("old/in/c", in: dstDir)
+        let log = srcDir.deletingLastPathComponent().appendingPathComponent("log")
+        var options = CopyOptions(source: srcDir, destination: dstDir)
+        options.purge = true
+        options.allowMassDelete = true
+        options.logFile = log
+        let logger = Logger(logFile: log, quiet: true)
+        _ = try await CopyEngine(options: options, logger: logger, progress: ProgressReporter(quiet: true)).run()
+        let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+            .filter { $0.contains("DELETE") || $0.contains("RMDIR") }.compactMap { $0.components(separatedBy: "/dst/").last }
+        let order = lines.filter { $0.hasPrefix("old") }
+        XCTAssertEqual(order.last, "old")
+        XCTAssertEqual(order.dropLast().last, "old/in")
+    }
+
+    func testDateToleranceByDestination() throws {
+        let fraction = Date(timeIntervalSince1970: 1_700_000_000.5), whole = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(DestinationComparator.timeTolerance(on: "exfat", destination: whole), 2)
+        XCTAssertEqual(DestinationComparator.timeTolerance(on: "msdos", destination: fraction), 2)
+        XCTAssertEqual(DestinationComparator.timeTolerance(on: "hfs", destination: whole), 1)
+        XCTAssertEqual(DestinationComparator.timeTolerance(on: "apfs", destination: fraction), 0.011)
+        let settings = CompareSettings(includeSame: false, checksum: false, excludeOlder: false)
+        func verdict(_ source: Date, _ destination: Date) -> CompareVerdict {
+            let file = FileInfo(url: srcDir.appendingPathComponent("f"), size: 12, relativePath: "/f", modificationDate: source)
+            return DestinationComparator.verdict(for: file, destinationPath: dstDir.path + "/f", settings: settings, listed: (12, destination))
+        }
+        XCTAssertEqual(verdict(fraction.addingTimeInterval(0.6), fraction), .copy)
+        XCTAssertEqual(verdict(fraction.addingTimeInterval(0.005), fraction), .skip)
+        XCTAssertEqual(verdict(whole.addingTimeInterval(0.6), whole), .skip)
+        XCTAssertEqual(verdict(FileOperations.unfinishedDate, FileOperations.unfinishedDate), .copy)
+        XCTAssertEqual(FileOperations.storable(Date(timeIntervalSince1970: 0), on: "apfs").timeIntervalSince1970, 0)
+        XCTAssertGreaterThan(FileOperations.storable(Date(timeIntervalSince1970: 0), on: "msdos"), FileOperations.unfinishedDate)
+    }
+
+    func testChecksumFullCatchesWrongSample() async throws {
+        var bytes = [UInt8](repeating: 1, count: 100_000)
+        createFile("f", in: srcDir, content: String(decoding: bytes, as: UTF8.self))
+        bytes[20_000] = 2 // outside the three samples
+        createFile("f", in: dstDir, content: String(decoding: bytes, as: UTF8.self))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_600_000_000)], ofItemAtPath: dstDir.path + "/f")
+        var options = CopyOptions(source: srcDir, destination: dstDir)
+        options.checksum = true
+        func run() async throws -> Int {
+            try await CopyEngine(options: options, logger: Logger(quiet: true), progress: ProgressReporter(quiet: true)).run().filesCopied
+        }
+        let sampled = try await run()
+        options.checksum = false
+        let plain = try await run()
+        options.checksumFull = true
+        let full = try await run()
+        XCTAssertEqual([sampled, plain, full], [0, 0, 1])
+    }
+
+    // MARK: - Links, locks and what a mirror sets aside
+
+    private func unlock(_ paths: String...) {
+        for path in paths { _ = lchflags(base.appendingPathComponent(path).path, 0) }
+    }
+
+    private func mode(_ mode: Int, _ paths: String...) {
+        for path in paths { try! fm.setAttributes([.posixPermissions: mode], ofItemAtPath: base.appendingPathComponent(path).path) }
+    }
+
+    private func mirror(_ configure: (inout CopyOptions) -> Void = { _ in }) async throws -> CopyResult {
+        var options = CopyOptions(source: srcDir, destination: dstDir)
+        options.mirror = true
+        options.allowMassDelete = true
+        options.retryCount = 0
+        configure(&options)
+        return try await run(options)
+    }
+
+    func testNothingIsWrittenThroughALinkThatStays() async throws {
+        createFile("d/sub/f", in: srcDir, content: "new")
+        createFile("out/sub/f", in: base, content: "outside")
+        try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: dstDir.path + "/d", withDestinationPath: base.path + "/out")
+        XCTAssertEqual(lchflags(dstDir.path + "/d", UInt32(UF_IMMUTABLE)), 0)
+        defer { unlock("dst/d") }
+        let result = try await run(CopyOptions(source: srcDir, destination: dstDir))
+        XCTAssertEqual(result.filesFailed, 1)
+        XCTAssertEqual(try String(contentsOf: base.appendingPathComponent("out/sub/f"), encoding: .utf8), "outside")
+    }
+
+    func testLinkInAReadOnlyCopyIsReplaced() async throws {
+        createFile("p/d/f", in: srcDir)
+        try fm.createDirectory(at: dstDir.appendingPathComponent("p"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: dstDir.path + "/p/d", withDestinationPath: base.path)
+        mode(0o555, "src/p", "dst/p")
+        let result = try await run(CopyOptions(source: srcDir, destination: dstDir))
+        XCTAssertEqual(result.filesFailed, 0)
+        XCTAssertFalse(exists("f", in: base))
+        XCTAssertTrue(exists("p/d/f", in: dstDir))
+    }
+
+    func testMirrorLeavesALockedExtra() async throws {
+        createFile("k", in: srcDir)
+        createFile("locked", in: dstDir)
+        XCTAssertEqual(lchflags(dstDir.path + "/locked", UInt32(UF_IMMUTABLE)), 0)
+        defer { unlock("dst/locked") }
+        let result = try await mirror()
+        XCTAssertEqual(result.filesFailed, 1)
+        XCTAssertTrue(exists("locked", in: dstDir))
+    }
+
+    func testWhatWasInTheWayComesBackAfterAFailedCopy() async throws {
+        createFile("x", in: srcDir)
+        createFile("d/bad", in: srcDir)
+        createFile("x/old", in: dstDir)
+        createFile("d", in: dstDir, content: "old file")
+        mode(0o000, "src/x", "src/d/bad")
+        let result = try await mirror()
+        XCTAssertTrue(exists("x/old", in: dstDir), "nothing replaced it, so it is back")
+        let aside = try fm.contentsOfDirectory(atPath: dstDir.path).filter { $0.hasPrefix(".macrobo-aside-") }
+        XCTAssertEqual(aside.count, 1, "the new folder is there, so the old file stays aside")
+        XCTAssertEqual(result.filesFailed, 3)
+        XCTAssertEqual(result.filesDeleted, 0)
+    }
+
+    func testLockedSourceFolderDoesNotBreakTheNextRun() async throws {
+        createFile("d/f", in: srcDir)
+        XCTAssertEqual(lchflags(srcDir.path + "/d", UInt32(UF_IMMUTABLE)), 0)
+        defer { unlock("src/d", "dst/d") }
+        _ = try await run(CopyOptions(source: srcDir, destination: dstDir))
+        unlock("src/d")
+        createFile("d/g", in: srcDir)
+        XCTAssertEqual(lchflags(srcDir.path + "/d", UInt32(UF_IMMUTABLE)), 0)
+        let result = try await run(CopyOptions(source: srcDir, destination: dstDir))
+        XCTAssertEqual(result.filesFailed, 0)
+        var info = stat()
+        XCTAssertEqual(lstat(dstDir.path + "/d", &info), 0)
+        XCTAssertNotEqual(info.st_flags & UInt32(UF_IMMUTABLE), 0)
+    }
+
+    func testMirrorReplacesInAReadOnlyFolder() async throws {
+        createFile("r/x", in: srcDir)
+        createFile("r/x/old", in: dstDir)
+        mode(0o555, "src/r", "dst/r")
+        let result = try await mirror()
+        XCTAssertEqual(result.filesFailed, 0)
+        XCTAssertFalse(exists("r/x/old", in: dstDir))
+    }
+
+    func testAnExactNameIsNotRespelled() {
+        XCTAssertNil(CopyEngine.storedName("a", among: ["A", "a"], matching: .ignoresCase))
+        XCTAssertEqual(CopyEngine.storedName("a", among: ["A"], matching: .ignoresCase), "A")
+    }
+
+    func testUnreadableFolderIsOneFailure() async throws {
+        createFile("u/f", in: srcDir)
+        mode(0o000, "src/u")
+        let result = try await run(CopyOptions(source: srcDir, destination: dstDir))
+        XCTAssertEqual(result.filesFailed, 1)
+    }
+
+    func testMoveAllWithNoEmptyRemovesEmptySourceFolders() async throws {
+        createFile("f", in: srcDir)
+        try fm.createDirectory(at: srcDir.appendingPathComponent("empty"), withIntermediateDirectories: true)
+        var options = CopyOptions(source: srcDir, destination: dstDir)
+        options.moveAll = true
+        options.includeEmptyDirectories = false
+        _ = try await run(options)
+        XCTAssertFalse(exists("empty", in: srcDir))
+    }
+
+    func testParallelDeleteOfAFolderSetAsideSparesTheNewOne() async throws {
+        createFile("x", in: srcDir, content: "new")
+        createFile("d/f", in: srcDir, content: "new")
+        createFile("x/f0", in: dstDir)
+        for i in 0..<40 { createFile("x/sub/g\(i)", in: dstDir) }
+        createFile("d/extra/f", in: dstDir)
+        createFile("d/f", in: dstDir)
+        let result = try await mirror()
+        XCTAssertEqual([result.filesFailed, result.filesDeleted], [0, 42])
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dstDir.path).sorted(), ["d", "x"])
+        XCTAssertEqual(try String(contentsOf: dstDir.appendingPathComponent("d/f"), encoding: .utf8), "new")
     }
 }

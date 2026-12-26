@@ -36,6 +36,11 @@ public struct CopyResult {
     public var filesDeleted: Int = 0
     public var directoriesCreated: Int = 0
     public var directoriesDeleted: Int = 0
+    /// Files never started because the destination can take no more
+    public var notTried: Int = 0
+    /// The summary's sentence for why the run stopped; then nothing more is deleted
+    public var stopReason: String?
+    public var failuresKeepingExtras: Int = 0
     public var bytesCopied: UInt64 = 0
     public var bytesSkipped: UInt64 = 0
     public var errors: [(path: String, error: Error)] = []
@@ -148,6 +153,9 @@ public struct CopyResult {
             if filesFailed > 0 {
                 lines.append(row("Files failed", formatCount(filesFailed)))
             }
+            if stopReason != nil {
+                lines.append(row("Files not tried", formatCount(notTried)))
+            }
             if filesDeleted > 0 {
                 lines.append(row("Files deleted", formatCount(filesDeleted)))
             }
@@ -165,12 +173,21 @@ public struct CopyResult {
             lines.append("")
         }
 
+        if failuresKeepingExtras > 0 {
+            lines.append(" Nothing was deleted because \(formatCount(failuresKeepingExtras, "item")) failed. The next run without failures deletes the extras.")
+            lines.append("")
+        }
+        if let stopReason {
+            lines.append(" " + stopReason)
+            lines.append("")
+        }
+
         // Name clashes: the file left out and the one copied in its place
         if !nameClashes.isEmpty {
             lines.append(" Name clashes (\(nameClashReason)):")
             for clash in nameClashes.prefix(10) {
-                lines.append("   Not copied:   " + String(clash.path.dropFirst()))
-                lines.append("   Same name as: " + String(clash.sameAs.dropFirst()))
+                lines.append("   Not copied:   " + shown(String(clash.path.dropFirst())))
+                lines.append("   Same name as: " + shown(String(clash.sameAs.dropFirst())))
             }
             if nameClashes.count > 10 {
                 lines.append("   ... and \(formatCount(nameClashes.count - 10, "more name clash", "more name clashes"))")
@@ -182,7 +199,7 @@ public struct CopyResult {
         if !errors.isEmpty {
             lines.append(" Errors:")
             for (path, error) in errors.prefix(10) {
-                lines.append("   " + Self.failureText(path: path, error: error))
+                lines.append("   " + shown(Self.failureText(path: path, error: error)))
             }
             if errors.count > 10 {
                 lines.append("   ... and \(formatCount(errors.count - 10, "more error"))")

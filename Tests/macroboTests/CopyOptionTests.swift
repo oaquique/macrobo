@@ -202,4 +202,134 @@ final class CopyOptionTests: XCTestCase {
             XCTAssertTrue(text.contains("Listed source"), "steps are logged")
         }
     }
+
+    // MARK: - Listing and filters
+
+    private func list(skipHidden: Bool = false, excludeDirs: [String] = [], excludeFiles: [String] = []) throws -> SourceEnumeration {
+        try FileEnumerator.enumerateSource(
+            source: src, skipHidden: skipHidden, excludeDirs: excludeDirs, excludeFiles: excludeFiles,
+            includeFiles: [], minSize: nil, maxSize: nil
+        )
+    }
+
+    private func put(_ names: [String]) throws {
+        for name in names {
+            let url = src.appendingPathComponent(name)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("d".utf8).write(to: url)
+        }
+    }
+
+    func testDotUnderscoreFilesAreCopied() async throws {
+        try put(["x", "._x", "sub/._alone"])
+        _ = try await run(CopyOptions(source: src, destination: dst))
+        XCTAssertTrue(fm.fileExists(atPath: dst.appendingPathComponent("._x").path))
+        XCTAssertTrue(fm.fileExists(atPath: dst.appendingPathComponent("sub/._alone").path))
+        XCTAssertEqual(try list(skipHidden: true).files.map(\.relativePath), ["/x"])
+    }
+
+    func testAttributeFileIsKnownByItsFirstBytes() throws {
+        try Data([0, 5, 0x16, 7, 0]).write(to: src.appendingPathComponent("._apple"))
+        try put(["._mine", "._locked"])
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: src.appendingPathComponent("._locked").path)
+        XCTAssertTrue(FileOperations.isAttributeFile(src.appendingPathComponent("._apple").path))
+        XCTAssertFalse(FileOperations.isAttributeFile(src.appendingPathComponent("._mine").path))
+        XCTAssertFalse(FileOperations.isAttributeFile(src.appendingPathComponent("._locked").path), "unreadable is never skipped")
+    }
+
+    func testPipeIsListedAsSpecial() throws {
+        try put(["a", "sub/b.macrobo-partial", "skip/c", "x.log"])
+        XCTAssertEqual(mkfifo(src.appendingPathComponent("sub/pipe").path, 0o644), 0)
+        try fm.createSymbolicLink(atPath: src.appendingPathComponent("link").path, withDestinationPath: "a")
+        let listing = try list(excludeDirs: ["skip"], excludeFiles: ["*.log"])
+        XCTAssertEqual(listing.specialFiles, ["/sub/pipe"])
+        XCTAssertEqual(listing.partialFiles, ["/sub/b.macrobo-partial"])
+        XCTAssertEqual(listing.files.map(\.relativePath), ["/a", "/link"])
+        XCTAssertEqual(listing.leftOutNames, ["/skip", "/sub/b.macrobo-partial", "/sub/pipe", "/x.log"])
+    }
+
+    func testFinderHiddenFileIsCopiedWithSkipHidden() throws {
+        try put(["shown", "finder", ".dot", ".dotdir/in"])
+        XCTAssertEqual(chflags(src.appendingPathComponent("finder").path, UInt32(UF_HIDDEN)), 0)
+        let listing = try list(skipHidden: true)
+        XCTAssertEqual(listing.files.map(\.relativePath), ["/finder", "/shown"])
+        XCTAssertEqual(listing.leftOutNames, ["/.dot", "/.dotdir"])
+    }
+
+    func testOnlyStarAndQuestionMarkAreSpecial() {
+        func matches(_ pattern: String, _ name: String) -> Bool {
+            FileEnumerator.matches(name, regex: FileEnumerator.compileGlobPattern(pattern), fallbackPattern: pattern)
+        }
+        for name in ["a (1).txt", "x[1]", "a+b.txt", "$5", "^a", "a|b", "a.b", "a{2}", "a\\b"] {
+            XCTAssertTrue(matches(name, name), name)
+        }
+        XCTAssertFalse(matches("*(1)*", "file1.txt"))
+        XCTAssertFalse(matches("a+b.txt", "aab.txt"))
+        XCTAssertFalse(matches("a|b", "a"))
+        XCTAssertFalse(matches("a.b", "axb"))
+        XCTAssertTrue(matches("a?c*", "abc.txt"))
+        XCTAssertTrue(matches("a?b*", "a\nb\nc") && !matches("a", "a\n"), "line breaks are characters like any other")
+        // Either Unicode form of an accented name
+        XCTAssertTrue(matches("caf\u{e9}*", "cafe\u{301}.txt"))
+        XCTAssertTrue(matches("cafe\u{301}*", "caf\u{e9}.txt"))
+    }
+
+    func testTrailingSlashInPatternIsIgnored() throws {
+        try put(["build/a", "keep"])
+        XCTAssertEqual(try list(excludeDirs: ["build/"]).files.map(\.relativePath), ["/keep"])
+    }
+
+    func testDotUnderscoreFoldersLinksAndPipesAreListedOnce() async throws {
+        try put(["x", "._d/a", "._d/b"])
+        try fm.createSymbolicLink(atPath: src.appendingPathComponent("._l").path, withDestinationPath: "x")
+        XCTAssertEqual(mkfifo(src.appendingPathComponent("._p").path, 0o644), 0)
+        let listing = try list()
+        XCTAssertEqual(listing.files.map(\.relativePath), ["/._d/a", "/._d/b", "/._l", "/x"])
+        XCTAssertEqual(listing.specialFiles, ["/._p"])
+        XCTAssertEqual(listing.leftOutNames, ["/._p"])
+
+        var options = CopyOptions(source: src, destination: dst)
+        var result = try await run(options)
+        XCTAssertEqual(result.filesCopied, 4)
+        XCTAssertEqual(result.filesFailed, 0)
+        XCTAssertTrue(result.nameClashes.isEmpty)
+
+        for name in ["._e/f", "._e/g", "other"] {
+            let url = dst.appendingPathComponent(name)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("e".utf8).write(to: url)
+        }
+        options.mirror = true
+        options.allowMassDelete = true
+        result = try await run(options)
+        XCTAssertEqual(result.filesCopied, 0)
+        XCTAssertEqual(result.filesDeleted, 3)
+        XCTAssertEqual(result.directoriesDeleted, 1)
+        XCTAssertTrue(result.nameClashes.isEmpty)
+    }
+
+    func testDotUnderscoreNameKeepsItsBytes() throws {
+        let name = "._caf\u{e9}"  // composed: c3 a9
+        let fd = (src.path + "/" + name).withCString { open($0, O_CREAT | O_WRONLY, 0o644) }
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        close(fd)
+        let file = try XCTUnwrap(try list().files.first)
+        XCTAssertEqual(Array(file.relativePath.utf8), Array(("/" + name).utf8))
+        let bytes = file.url.withUnsafeFileSystemRepresentation { Array(String(cString: $0!).utf8.suffix(name.utf8.count)) }
+        XCTAssertEqual(bytes, Array(name.utf8))
+    }
+
+    func testItemWhoseTypeCannotBeReadIsReported() throws {
+        try put(["shut/f", "._locked", "ok"])
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: src.appendingPathComponent("shut").path)
+        // Only the "._" entries are looked at one by one, so only they can fail that way
+        let locked = src.appendingPathComponent("._locked").path
+        let chmod = try Process.run(URL(fileURLWithPath: "/bin/chmod"), arguments: ["+a", "everyone deny readattr", locked])
+        chmod.waitUntilExit()
+        defer { try? Process.run(URL(fileURLWithPath: "/bin/chmod"), arguments: ["-N", locked]).waitUntilExit() }
+        let listing = try list()
+        XCTAssertEqual(listing.files.map(\.relativePath), ["/ok"])
+        XCTAssertEqual(listing.unreadableDirectories.map(\.relativePath), ["/._locked", "/shut"])
+        XCTAssertEqual(listing.unreadableDirectories.first?.reason, "Permission denied")
+    }
 }

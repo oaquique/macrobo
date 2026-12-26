@@ -44,7 +44,14 @@ public actor ProgressReporter {
     private var totalBytes: UInt64 = 0
     private var completedFiles: Int = 0
     private var completedBytes: UInt64 = 0
+    private var failedFiles: Int = 0
+    /// Copied, then failed: JSON doesn't count those as completed
+    private var failedAfterCopy = 0
+    private var failedBytes: UInt64 = 0
+    /// The copy phase's time, once it is over: nothing is redrawn after that
+    private var copyElapsed: TimeInterval?
     private var startTime: Date = Date()
+    private var cachedTerminalHeight: Int = 1000  // until the terminal says
     private var cachedTerminalWidth: Int = 0
     private var lastWidthCheck: Date = .distantPast
 
@@ -57,9 +64,16 @@ public actor ProgressReporter {
             } else if cachedTerminalWidth == 0 {
                 cachedTerminalWidth = 80
             }
+            if ws.ws_row > 0 { cachedTerminalHeight = Int(ws.ws_row) }
             lastWidthCheck = now
         }
         return cachedTerminalWidth
+    }
+
+    /// Read along with the width
+    private var terminalHeight: Int {
+        _ = terminalWidth
+        return cachedTerminalHeight
     }
 
     private var spinnerIndex: Int = 0
@@ -128,10 +142,24 @@ public actor ProgressReporter {
             default: parts.append("\"\(k)\":\"\(Self.jsonEscape("\(value)"))\"")
             }
         }
-        let json = "{\(parts.joined(separator: ","))}\n"
+        writeOut("{\(parts.joined(separator: ","))}\n")
+    }
+
+    /// Writes all of the text: one write may take only part of it, or nothing while a
+    /// non-blocking pipe is full
+    private func writeOut(_ text: String) {
         fflush(stdout)
-        json.utf8CString.withUnsafeBufferPointer { ptr in
-            _ = Darwin.write(STDOUT_FILENO, ptr.baseAddress, json.utf8.count)
+        var rest = ArraySlice(text.utf8)
+        while !rest.isEmpty {
+            let written = rest.withUnsafeBytes { Darwin.write(STDOUT_FILENO, $0.baseAddress, $0.count) }
+            if written >= 0 {
+                rest = rest.dropFirst(written)
+            } else if errno == EAGAIN {
+                var output = pollfd(fd: STDOUT_FILENO, events: Int16(POLLOUT), revents: 0)
+                _ = poll(&output, 1, -1)
+            } else if errno != EINTR {
+                return
+            }
         }
     }
 
@@ -140,6 +168,7 @@ public actor ProgressReporter {
         self.totalFiles = files
         self.totalBytes = bytes
         self.startTime = Date()
+        self.copyElapsed = nil
         self.completedFiles = 0
         self.completedBytes = 0
         self.activeFiles = [:]
@@ -245,12 +274,16 @@ public actor ProgressReporter {
         updateDisplay()
     }
 
-    /// Removes a failed/skipped file from active display
-    func fileFailed(key: String) {
-        // Just remove from active files - don't add to completed list
-        // The file count will be tracked by CopyResult
-        activeFiles.removeValue(forKey: key)
-        completedFiles += 1  // Count as processed for progress purposes
+    /// Takes a failed file off the display and counts it apart. `path` is the path from the
+    /// source folder, as given to `fileStarted`. JSON mode gets a "file_failed" event.
+    func fileFailed(path: String, reason: String, completed: Bool = false) {
+        if completed { failedAfterCopy += 1 } // the bar keeps it: its copy finished
+        if let progress = activeFiles.removeValue(forKey: path) { failedBytes += progress.totalBytes }
+        failedFiles += 1
+        if mode == .json {
+            writeJSON(["event": "file_failed", "path": String(path.drop { $0 == "/" }), "error": reason])
+            return
+        }
         updateDisplay()
     }
 
@@ -270,14 +303,11 @@ public actor ProgressReporter {
         let line = formatStepLine(mark: String(Self.spinnerChars[spinnerIndex]), name: name, detail: detail)
         let fitted = String(line.prefix(max(1, terminalWidth - 1)))
         let buf = "\r\u{1B}[K" + fitted
-        fflush(stdout)
-        buf.utf8CString.withUnsafeBufferPointer { ptr in
-            _ = Darwin.write(STDOUT_FILENO, ptr.baseAddress, buf.utf8.count)
-        }
+        writeOut(buf)
     }
 
     /// Replaces the live line with the finished step: "✓ Listed source   6,779 files, 1,337 folders   0.6 s"
-    func stepDone(id: String, name: String, detail: String, seconds: TimeInterval, counts: [String: Int]) {
+    func stepDone(id: String, name: String, detail: String, seconds: TimeInterval, counts: [String: Int], printed: Bool = true) {
         if mode == .json {
             var event: [String: Any] = ["event": "step", "step": id, "state": "done", "seconds": seconds]
             for (k, v) in counts { event[k] = v }
@@ -285,7 +315,7 @@ public actor ProgressReporter {
             return
         }
         let clear = live ? "\r\u{1B}[K" : ""
-        guard showSteps else {
+        guard showSteps && printed else {
             if !clear.isEmpty { print(clear, terminator: ""); fflush(stdout) }
             return
         }
@@ -310,7 +340,7 @@ public actor ProgressReporter {
             return
         }
         let suffix = folder ? "/ (folder)" : bytes.map { " (\(formatBytes($0)))" } ?? ""
-        line("  WOULD \(action.uppercased()): \(path)\(suffix)")
+        line("  WOULD \(action.uppercased()): \(shown(path))\(suffix)")
     }
 
     /// A source file left out because another one has the same name at the destination.
@@ -322,7 +352,7 @@ public actor ProgressReporter {
             return
         }
         if dryRun {
-            line("  WOULD SKIP (name clash): \(path)")
+            line("  WOULD SKIP (name clash): \(shown(path))")
         }
     }
 
@@ -345,19 +375,9 @@ public actor ProgressReporter {
     func finish() -> TimeInterval {
         let now = Date()
         let elapsed = now.timeIntervalSince(startTime)
-        if mode == .json {
-            let overallSpeed = elapsed > 0.001 ? Double(completedBytes) / elapsed : 0
-            writeJSON([
-                "event": "summary" as String,
-                "completed_files": completedFiles as Int,
-                "total_files": totalFiles as Int,
-                "completed_bytes": completedBytes,
-                "total_bytes": totalBytes,
-                "speed": overallSpeed,
-                "elapsed": elapsed
-            ])
-            return elapsed
-        }
+        copyElapsed = elapsed
+        // JSON mode's summary waits for the last step: see summarize()
+        if mode == .json { return elapsed }
         guard !quiet else { return elapsed }
         guard isTerminal else {
             // No live frame was drawn: just the final total, as the screen ends up showing it
@@ -386,21 +406,39 @@ public actor ProgressReporter {
         return elapsed
     }
 
+    /// JSON mode's summary, sent once, after the last step
+    func summarize() {
+        guard mode == .json else { return }
+        let elapsed = copyElapsed ?? Date().timeIntervalSince(startTime)
+        writeJSON([
+            "event": "summary" as String,
+            "completed_files": completedFiles - failedAfterCopy,
+            "total_files": totalFiles as Int,
+            "failed": failedFiles as Int,
+            "completed_bytes": completedBytes,
+            "total_bytes": totalBytes,
+            "speed": elapsed > 0.001 ? Double(completedBytes) / elapsed : 0,
+            "elapsed": elapsed
+        ])
+    }
+
     // MARK: - Display Rendering
 
     private func updateDisplay() {
-        guard live, totalFiles > 0 else { return }
+        guard live, totalFiles > 0, copyElapsed == nil else { return }
 
         let now = Date()
 
         // Build content lines (completed + active)
         var contentLines: [String] = []
-        let recentCompleted = completedList.suffix(maxCompletedToShow)
-        for completed in recentCompleted {
+        // The frame has to fit the window: lines that scroll off its top can't be redrawn.
+        // Older finished files go first.
+        let shownLines = linesShown(height: terminalHeight, finished: completedList.count, active: activeFiles.count)
+        for completed in completedList.suffix(shownLines.finished) {
             contentLines.append(formatCompletedLine(completed))
         }
         let sortedActive = activeFiles.values.sorted { $0.index < $1.index }
-        for progress in sortedActive {
+        for progress in sortedActive.prefix(shownLines.active) {
             contentLines.append(formatActiveLine(progress, now: now))
         }
 
@@ -410,13 +448,15 @@ public actor ProgressReporter {
 
         // Frame height never shrinks — pad between content and footer
         // so the total line stays pinned to the bottom
-        let footerLines = 2
+        let footerLines = shownLines.footer
+        guard footerLines > 0 else { return }
+        displayLines = min(displayLines, terminalHeight - 1)  // the window shrank
         let minContentLines = max(contentLines.count, displayLines - footerLines)
         let frameSize = minContentLines + footerLines
 
         // Build the entire frame in one buffer for atomic write
         var buf = ""
-        buf += "\u{1B}[?25l"  // hide cursor
+        buf += "\u{1B}[?25l\u{1B}[?7l"  // hide cursor; cut off, not wrap (emoji are 2 columns wide)
         if displayLines > 0 {
             buf += "\u{1B}[\(displayLines)A"  // move to top of previous frame
         }
@@ -430,17 +470,21 @@ public actor ProgressReporter {
             buf += "\u{1B}[2K\n"
         }
         // Footer (separator + total) — always at the bottom of the frame
-        buf += "\u{1B}[2K\(separator)\n"
+        if footerLines > 1 { buf += "\u{1B}[2K\(separator)\n" }
         buf += "\u{1B}[2K\(String(totalLine.prefix(terminalWidth - 1)))\n"
-        buf += "\u{1B}[?25h"  // show cursor
+        buf += "\u{1B}[?7h\u{1B}[?25h"  // wrap again, show cursor
 
         displayLines = frameSize
 
         // Write atomically via file descriptor to bypass Swift print buffering
-        fflush(stdout)
-        buf.utf8CString.withUnsafeBufferPointer { ptr in
-            _ = Darwin.write(STDOUT_FILENO, ptr.baseAddress, buf.utf8.count)
-        }
+        writeOut(buf)
+    }
+
+    /// How many lines of each kind fit a window of this height: the cursor takes one line, and
+    /// the footer is the total line, then the separator above it, as far as there is room
+    func linesShown(height: Int, finished: Int, active: Int) -> (finished: Int, active: Int, footer: Int) {
+        let room = max(0, height - 3)
+        return (max(0, min(maxCompletedToShow, finished, room - active)), min(active, room), max(0, min(2, height - 1)))
     }
 
     /// Tests: lay lines out for this terminal width
@@ -493,7 +537,7 @@ public actor ProgressReporter {
         // Calculate space for filename (counter + space + name + space + stats)
         let usedWidth = counterWidth + 1 + stats.count + 1
         let nameWidth = max(10, terminalWidth - 1 - usedWidth)
-        let truncatedName = formatTruncate(completed.name, maxWidth: nameWidth, pad: true)
+        let truncatedName = formatTruncate(shown(completed.name), maxWidth: nameWidth, pad: true)
 
         return "\(counter) \(truncatedName) \(stats)"
     }
@@ -506,7 +550,7 @@ public actor ProgressReporter {
             let stats = "Syncing to disk..."
             let usedWidth = counterWidth + 1 + stats.count + 1
             let nameWidth = max(10, terminalWidth - 1 - usedWidth)
-            let truncatedName = formatTruncate(progress.fileName, maxWidth: nameWidth, pad: true)
+            let truncatedName = formatTruncate(shown(progress.fileName), maxWidth: nameWidth, pad: true)
             return "\(counter) \(truncatedName) \(stats)"
         }
 
@@ -525,7 +569,7 @@ public actor ProgressReporter {
         // Calculate space for filename
         let usedWidth = counterWidth + 1 + stats.count + 1
         let nameWidth = max(10, terminalWidth - 1 - usedWidth)
-        let truncatedName = formatTruncate(progress.fileName, maxWidth: nameWidth, pad: true)
+        let truncatedName = formatTruncate(shown(progress.fileName), maxWidth: nameWidth, pad: true)
 
         return "\(counter) \(truncatedName) \(stats)"
     }
@@ -541,9 +585,10 @@ public actor ProgressReporter {
         let sizeStr = formatSize(completedBytes)
 
         // Calculate ETA for remaining
+        let bytesToCopy = totalBytes - min(failedBytes, totalBytes)
         var etaStr = formatDuration(0, compact: true)
-        if overallSpeed > 0 && completedBytes < totalBytes {
-            let remaining = Double(totalBytes - completedBytes) / overallSpeed
+        if overallSpeed > 0 && completedBytes < bytesToCopy {
+            let remaining = Double(bytesToCopy - completedBytes) / overallSpeed
             etaStr = formatDuration(remaining, compact: true)
         }
 

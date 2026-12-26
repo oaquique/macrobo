@@ -97,18 +97,18 @@ struct MacroboCommand: AsyncParsableCommand {
     // MARK: - Retry Options
 
     @Option(name: [.customShort("r"), .customLong("retry")],
-            help: "Number of retries on failed copies")
-    var retryCount: Int = 3
+            help: "Number of retries on failed copies (default: 3)")
+    var retryCount: Int?
 
     @Option(name: [.customShort("w"), .customLong("wait")],
-            help: "Wait time between retries in seconds")
-    var retryWait: Int = 5
+            help: "Wait time between retries in seconds (default: 5)")
+    var retryWait: Int?
 
     // MARK: - Performance Options
 
     @Option(name: [.customShort("t"), .customLong("threads")],
-            help: "Number of parallel copy threads")
-    var threadCount: Int = 8
+            help: "Number of parallel copy threads (default: 8)")
+    var threadCount: Int?
 
     @Flag(name: .customLong("no-resume"),
           help: "Disable resume for interrupted copies")
@@ -234,6 +234,11 @@ struct MacroboCommand: AsyncParsableCommand {
             fputs("Error: destination is required (provide as argument or in config file)\n", stderr)
             throw ExitCode(1)
         }
+        // An empty path would mean the current folder
+        for (role, path) in [("source", resolvedSource), ("destination", resolvedDest)]
+        where path.trimmingCharacters(in: .whitespaces).isEmpty {
+            throw MacroboError.refused("No \(role) given")
+        }
 
         let sourceURL = URL(fileURLWithPath: (resolvedSource as NSString).expandingTildeInPath)
         let destURL = URL(fileURLWithPath: (resolvedDest as NSString).expandingTildeInPath)
@@ -241,13 +246,14 @@ struct MacroboCommand: AsyncParsableCommand {
         var options = CopyOptions(source: sourceURL, destination: destURL)
 
         // Apply config file values first (CLI flags override below)
-        var configWarnings: [String] = []
-        if let config = loadedConfig {
-            config.apply(to: &options, warnings: &configWarnings)
-        }
+        var given: Set<String> = []
+        if skipEmptyDirs || includeEmptyDirs { given.formUnion(["no-empty", "include-empty"]) }
+        if logFile != nil || logAppendFile != nil { given.formUnion(["log", "log-append"]) }
+        try loadedConfig?.apply(to: &options, setOnCommandLine: given)
 
         // Directory options
-        options.includeEmptyDirectories = !skipEmptyDirs
+        if includeEmptyDirs { options.includeEmptyDirectories = true }
+        if skipEmptyDirs { options.includeEmptyDirectories = false }
         if mirror { options.mirror = true }
         if purge { options.purge = true }
         if allowMassDelete { options.allowMassDelete = true }
@@ -261,28 +267,23 @@ struct MacroboCommand: AsyncParsableCommand {
         if checksumFull { options.checksumFull = true }
 
         // Retry options
-        options.retryCount = retryCount
-        options.retryWaitSeconds = retryWait
+        if let retryCount { options.retryCount = retryCount }
+        if let retryWait { options.retryWaitSeconds = retryWait }
 
         // Performance options
-        options.threadCount = threadCount
-        options.resumePartial = !noResume
-        if let bwlimit = bwlimit {
-            options.bandwidthLimit = parseSize(bwlimit) ?? 0
-        }
+        if let threadCount { options.threadCount = threadCount }
+        if noResume { options.resumePartial = false }
+        if let limit = try size(bwlimit, "--bwlimit") { options.bandwidthLimit = limit }
 
         // Filtering options
         if !excludeFiles.isEmpty { options.excludeFiles = excludeFiles }
         if !excludeDirs.isEmpty { options.excludeDirectories = excludeDirs }
         if !includeFiles.isEmpty { options.includeFiles = includeFiles }
-        if let maxSize = maxSize {
-            options.maxFileSize = parseSize(maxSize)
-        }
-        if let minSize = minSize {
-            options.minFileSize = parseSize(minSize)
-        }
+        if let limit = try size(maxSize, "--max-size") { options.maxFileSize = limit }
+        if let limit = try size(minSize, "--min-size") { options.minFileSize = limit }
 
         // Logging options
+        if logFile == "" || logAppendFile == "" { throw invalidValue(logFile == "" ? "--log" : "--log-append", "") }
         if let logAppend = logAppendFile {
             options.logFile = URL(fileURLWithPath: (logAppend as NSString).expandingTildeInPath)
             options.appendLog = true
@@ -294,10 +295,10 @@ struct MacroboCommand: AsyncParsableCommand {
         if quiet { options.quiet = true }
 
         // Copy options
-        options.copyAttributes = !noAttributes
-        options.copyTimestamps = !noTimestamps
-        options.copyPermissions = !noPermissions
-        options.copyExtendedAttributes = !noXattr
+        if noAttributes { options.copyAttributes = false }
+        if noTimestamps { options.copyTimestamps = false }
+        if noPermissions { options.copyPermissions = false }
+        if noXattr { options.copyExtendedAttributes = false }
 
         // Move options
         if moveFiles { options.moveFiles = true }
@@ -308,13 +309,11 @@ struct MacroboCommand: AsyncParsableCommand {
         if verify { options.verify = true }
 
         // Progress mode
-        let resolvedProgressMode: CopyOptions.ProgressMode
-        if let modeStr = progressMode {
-            resolvedProgressMode = CopyOptions.ProgressMode(rawValue: modeStr) ?? .bar
-        } else {
-            resolvedProgressMode = options.progressMode
+        if let progressMode {
+            guard let mode = CopyOptions.ProgressMode(rawValue: progressMode) else { throw invalidValue("--progress", progressMode) }
+            options.progressMode = mode
         }
-        options.progressMode = resolvedProgressMode
+        let resolvedProgressMode = options.progressMode
 
         // Create components
         // JSON mode keeps stdout pure JSON: the logger's console lines are suppressed
@@ -343,11 +342,6 @@ struct MacroboCommand: AsyncParsableCommand {
             print("  \(title)")
             print("  \(separator)")
             print("")
-
-            // Print config warnings
-            for warning in configWarnings {
-                print("  Warning: \(warning)")
-            }
         }
 
         // Run copy
@@ -356,7 +350,7 @@ struct MacroboCommand: AsyncParsableCommand {
 
             // Exit codes: 1 when any file failed; 3 when the run finished but some files were
             // left out because their names clash at the destination; 0 otherwise
-            if result.filesFailed > 0 {
+            if result.filesFailed > 0 || result.stopReason != nil {
                 throw ExitCode(1)
             }
             if !result.nameClashes.isEmpty {
@@ -368,4 +362,13 @@ struct MacroboCommand: AsyncParsableCommand {
         }
     }
 
+    private func invalidValue(_ option: String, _ value: String) -> MacroboError {
+        .refused("Invalid value for \(option): \"\(value)\"")
+    }
+
+    private func size(_ text: String?, _ option: String) throws -> UInt64? {
+        guard let text else { return nil }
+        guard let bytes = parseSize(text) else { throw invalidValue(option, text) }
+        return bytes
+    }
 }

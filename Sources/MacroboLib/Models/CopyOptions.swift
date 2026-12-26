@@ -1,7 +1,7 @@
 import Foundation
 
 /// Configuration options for the copy operation
-public struct CopyOptions {
+public struct CopyOptions: Sendable {
     // Source and destination
     public let source: URL
     public let destination: URL
@@ -55,7 +55,7 @@ public struct CopyOptions {
     public var bandwidthLimit: UInt64 = 0  // 0 = unlimited, bytes per second
 
     // Progress display
-    public enum ProgressMode: String {
+    public enum ProgressMode: String, Sendable {
         case bar, json, none
     }
     public var progressMode: ProgressMode = .bar
@@ -78,8 +78,17 @@ public struct CopyOptions {
         self.destination = destination
     }
 
+    /// Where the destination sits inside the source ("/a/b"), or nil; a plain copy leaves it out
+    public var nestedDestination: String? {
+        if let known = nested.value { return known }
+        let found = path(of: destination.path, inside: source.path)
+        nested.value = .some(found)
+        return found
+    }
+    private final class Once: @unchecked Sendable { var value: String?? }
+    private let nested = Once()
     /// Validates the options
-    public func validate() throws {
+    public func validate(volumesRoot: String = "/Volumes") throws {
         // Source must exist and be readable. stat() tells "missing" apart from "can't open"
         // (a network share that denies access), which FileManager.fileExists does not.
         switch VolumeInfo.directoryProblem(at: source.path) {
@@ -102,6 +111,74 @@ public struct CopyOptions {
         guard retryCount >= 0 else {
             throw MacroboError.invalidRetryCount(retryCount)
         }
+        // Larger numbers overflow when turned into attempts and nanoseconds
+        for (name, value) in [("--retry", retryCount), ("--wait", retryWaitSeconds)] where !(0...1_000_000_000).contains(value) {
+            throw MacroboError.refused("Invalid value for \(name): \"\(value)\"")
+        }
+        let moves = moveFiles || moveAll
+        if moves && (mirror || purge) {
+            throw MacroboError.refused("--move can't be combined with --mirror or --purge")
+        }
+        if let inside = nestedDestination {
+            if inside.isEmpty { throw MacroboError.refused("The source and the destination are the same folder.") }
+            if mirror || purge || moves {
+                throw MacroboError.refused("The destination is inside the source, so this run could delete it.")
+            }
+        }
+        // A plain copy is also refused when it would land on the source itself
+        if let inside = path(of: source.path, inside: destination.path),
+           mirror || purge || moves || FileManager.default.fileExists(atPath: source.path + inside) {
+            throw MacroboError.refused("The source is inside the destination, so this run could delete it.")
+        }
+        if purge && !mirror && !FileManager.default.fileExists(atPath: destination.path) {
+            throw MacroboError.refused("Destination not found: \(destination.path)")
+        }
+        // Resolved first: /Volumes holds a link to the startup disk
+        if VolumeInfo.isUnderUnmountedVolumeFolder(Self.resolved(destination.path), volumesRoot: Self.resolved(volumesRoot)) {
+            // Empty only for a folder that can be written: the system has nothing to say about it
+            let reason = VolumeInfo.writeProblem(at: destination.path) ?? ""
+            throw MacroboError.cannotWriteDestination(path: destination.path, reason: reason, unmountedVolume: true)
+        }
+        // Each copy thread holds files open, and macOS starts a process with room for only 256
+        var limit = rlimit()
+        let needed = rlim_t(min(threadCount, Int(OPEN_MAX))) * 4 + 64
+        if getrlimit(RLIMIT_NOFILE, &limit) == 0, limit.rlim_cur < needed {
+            limit.rlim_cur = min(needed, limit.rlim_max, rlim_t(OPEN_MAX))
+            setrlimit(RLIMIT_NOFILE, &limit)
+        }
+    }
+
+    /// The path of `child` below `folder` ("" when they are one), or nil; by the disk, not the spelling
+    private func path(of child: String, inside folder: String) -> String? {
+        var root = stat()
+        guard stat(folder, &root) == 0 else { return nil }
+        var path = Self.resolved(child)
+        var below = ""
+        while true {
+            var here = stat()
+            if stat(path, &here) == 0, Self.isSameFolder(here, root, path, folder) == true { return below }
+            guard path != "/" else { return nil }
+            below = "/" + (path as NSString).lastPathComponent + below
+            path = (path as NSString).deletingLastPathComponent
+        }
+    }
+
+    /// One disk goes by numbers, two network mounts by address (their numbers and dates say nothing); nil: unsure
+    static func isSameFolder(_ a: stat, _ b: stat, _ pathA: String, _ pathB: String) -> Bool? {
+        if a.st_dev == b.st_dev { return a.st_ino == b.st_ino }
+        guard let first = VolumeInfo.mount(holding: pathA), let second = VolumeInfo.mount(holding: pathB) else { return nil }
+        if first.isLocal || second.isLocal { return false }
+        return VolumeInfo.isSameAddress(first, second)
+    }
+
+    static func resolved(_ path: String) -> String {
+        if let real = realpath(path, nil) {
+            defer { free(real) }
+            return String(cString: real)
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        guard parent != path, !parent.isEmpty else { return path }
+        return (resolved(parent) as NSString).appendingPathComponent((path as NSString).lastPathComponent)
     }
 }
 
@@ -122,12 +199,20 @@ public enum MacroboError: Error, LocalizedError {
     case cannotCreateFolder(path: String, reason: String)
     /// A mirror or purge would delete too much; nothing was deleted
     case massDeleteBlocked(String)
+    /// The run or one of its settings is refused before anything is changed
+    case refused(String)
     case copyFailed(String, Error)
     case deleteFailed(String, Error)
+    case cannotDeleteSource(path: String, reason: String)
     case invalidThreadCount(Int)
     case invalidRetryCount(Int)
     case permissionDenied(String)
     case fileLocked(String)
+    /// One file couldn't be copied; each takes the destination path
+    case folderInTheWay(String)
+    case sourceChanged(String)
+    case busy(String)
+    case attributeFileInTheWay(String)
 
     private static let unmountedHint = "\nIt's a folder on this Mac, not a mounted drive or share. Mount it and try again."
 
@@ -147,17 +232,19 @@ public enum MacroboError: Error, LocalizedError {
         case .cannotCreateDestination(let path, let reason, let unmountedVolume):
             return "Can't create the destination \(path): \(reason)" + (unmountedVolume ? Self.unmountedHint : "")
         case .cannotWriteDestination(let path, let reason, let unmountedVolume):
-            return "Can't write to the destination \(path): \(reason)" + (unmountedVolume ? Self.unmountedHint : "")
+            return "Can't write to the destination \(path)" + (reason.isEmpty ? "." : ": \(reason)") + (unmountedVolume ? Self.unmountedHint : "")
         case .cannotCopyTo(let path, let reason):
             return "Can't copy to \(path): \(reason)"
         case .cannotRead(let path, let reason):
             return "Can't read \(path): \(reason)"
         case .cannotCreateFolder(let path, let reason):
             return "Can't create the folder \(path): \(reason)"
-        case .massDeleteBlocked(let message):
+        case .massDeleteBlocked(let message), .refused(let message):
             return message
         case .copyFailed(let path, let error):
             return "Failed to copy \(path): \(error.localizedDescription)"
+        case .cannotDeleteSource(let path, let reason):
+            return "Copied, but can't delete the source \(path): \(reason)"
         case .deleteFailed(let path, let error):
             return "Failed to delete \(path): \(error.localizedDescription)"
         case .invalidThreadCount(let count):
@@ -168,6 +255,14 @@ public enum MacroboError: Error, LocalizedError {
             return "Permission denied: \(path)"
         case .fileLocked(let path):
             return "File is locked: \(path)"
+        case .folderInTheWay(let path):
+            return "Can't copy to \(path): a folder with that name is there"
+        case .sourceChanged(let path):
+            return "Can't copy to \(path): the file changed while it was being copied"
+        case .busy(let path):
+            return "Can't copy to \(path): another macrobo run is copying it"
+        case .attributeFileInTheWay(let path):
+            return "Can't copy to \(path): replacing it would delete ._\((path as NSString).lastPathComponent)"
         }
     }
 }

@@ -72,13 +72,18 @@ public func parseSize(_ sizeStr: String) -> UInt64? {
         "T": 1_000_000_000_000
     ]
 
-    if let lastChar = str.last, let multiplier = multipliers[lastChar] {
-        let numStr = String(str.dropLast())
-        guard let num = UInt64(numStr) else { return nil }
-        return num * multiplier
-    } else {
-        return UInt64(str)
+    var number = str.hasSuffix("B") ? String(str.dropLast()) : str
+    let multiplier = number.last.flatMap { multipliers[$0] }
+    if multiplier != nil { number.removeLast() }
+    number = number.trimmingCharacters(in: .whitespaces)
+    if let whole = UInt64(number) {
+        let (bytes, overflow) = whole.multipliedReportingOverflow(by: multiplier ?? 1)
+        return overflow ? nil : bytes
     }
+    // A fraction needs a unit, and must come to at least one byte (0 means no limit)
+    guard let multiplier, number.allSatisfy({ "0123456789.".contains($0) }), let fraction = Double(number) else { return nil }
+    let bytes = fraction * Double(multiplier)
+    return (bytes == 0 || bytes >= 1) && bytes < Double(UInt64.max) ? UInt64(bytes) : nil
 }
 
 /// Formats a count with thousands separators ("6,779"), independent of the user's locale

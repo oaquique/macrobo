@@ -41,7 +41,7 @@ final class NameClashTests: XCTestCase {
             file("/Die Grossen Erfolge 4/05 - Irgendwo Auf Der Welt.m4a"),
             file("/Die Grossen Erfolge 4/13 - Heute Nacht Oder Nie.m4a"),
         ]
-        let (keep, clashes) = NameClashes.resolve(files, matching: .ignoresCase)
+        let (keep, clashes, _) = NameClashes.resolve(files) { _ in Self.mac }
         XCTAssertEqual(keep.count, 3, "merged folders: only the clashing file is left out")
         XCTAssertEqual(clashes, [NameClash(
             path: "/Die großen Erfolge 4/05 - Irgendwo auf der Welt.m4a",
@@ -52,31 +52,56 @@ final class NameClashTests: XCTestCase {
 
     func testSameChoiceWhateverTheListingOrder() {
         let a = [file("/b.txt"), file("/B.txt"), file("/x/A.txt"), file("/x/a.txt")]
-        let first = NameClashes.resolve(a, matching: .ignoresCase)
-        let second = NameClashes.resolve(a.reversed(), matching: .ignoresCase)
+        let first = NameClashes.resolve(a) { _ in Self.mac }
+        let second = NameClashes.resolve(a.reversed()) { _ in Self.mac }
         XCTAssertEqual(first.clashes, second.clashes)
         XCTAssertEqual(Set(first.keep.map(\.relativePath)), ["/B.txt", "/x/A.txt"])
     }
 
     func testThreeWayClashKeepsOne() {
         let files = [file("/readme"), file("/README"), file("/ReadMe")]
-        let (keep, clashes) = NameClashes.resolve(files, matching: .ignoresCase)
+        let (keep, clashes, _) = NameClashes.resolve(files) { _ in Self.mac }
         XCTAssertEqual(keep.map(\.relativePath), ["/README"])
         XCTAssertEqual(clashes.map(\.sameAs), ["/README", "/README"])
     }
 
     func testNoClashesOnExactDestination() {
         let files = [file("/a.txt"), file("/A.txt")]
-        let (keep, clashes) = NameClashes.resolve(files, matching: .exact)
+        let (keep, clashes, _) = NameClashes.resolve(files) { _ in NameRules(matching: .exact, attributeFiles: false) }
         XCTAssertEqual(keep.count, 2)
         XCTAssertTrue(clashes.isEmpty)
     }
 
-    func testFolderSpellingsPicksFirstOfEachGroup() {
-        let folders: Set<String> = ["/Music", "/music", "/Music/Die großen", "/Music/Die Grossen", "/Other"]
-        XCTAssertEqual(NameClashes.folderSpellings(folders, matching: .ignoresCase), ["/Music", "/Music/Die Grossen"])
-        XCTAssertEqual(NameClashes.folderSpellings(folders, matching: .exact), [])
+    /// Measured on real volumes: what one takes for one name has one key
+    func testKeysMatchWhatVolumesDo() {
+        func same(_ a: String, _ b: String, _ matching: NameMatching) -> Bool { matching.key(a) == matching.key(b) }
+        for matching in [NameMatching.ignoresCase, .ignoresHFSCase, .ignoresSimpleCase] {
+            XCTAssertTrue(same("\u{130}zmir", "i\u{307}zmir", matching))
+            XCTAssertTrue(same("\u{1FB7}", "\u{1FB6}\u{345}", matching))
+            XCTAssertTrue(same("\u{160}um", "\u{161}um", matching))
+        }
+        XCTAssertTrue(same("Caf\u{C9}", "cafe\u{301}", .ignoresWesternCase))
+        XCTAssertFalse(same("\u{160}um", "\u{161}um", .ignoresWesternCase))
+        XCTAssertTrue(same("a:b?", "A\u{F022}b\u{F025}", .ignoresWesternCase))
+        XCTAssertTrue(same("a:b ", "a\u{F022}b\u{F028}", .ignoresSimpleCase))
+        XCTAssertFalse(same("a:b", "a\u{F022}b", .ignoresCase))
+        XCTAssertFalse(same("a:b", "a\u{F022}b", .ignoresHFSCase))
+        XCTAssertTrue(same("photo", "pho\u{200E}to\u{FEFF}", .ignoresHFSCase))
+        XCTAssertTrue(same("\u{10A0}", "\u{10D0}", .ignoresHFSCase))
+        XCTAssertTrue(same("a", "a\u{F02A}", .ignoresSimpleCase))
     }
+
+    // Stands in for the per-device lookup: an HFS+ disk mounted at /disk inside an APFS destination
+    func testMountedDiskInsideDestinationUsesItsOwnRules() {
+        let files = [file("/disk/photo"), file("/disk/pho\u{200E}to"), file("/own/photo"), file("/own/pho\u{200E}to")]
+        let (_, clashes, stay) = NameClashes.resolve(files) {
+            $0 == "/disk" ? NameRules(matching: .ignoresHFSCase, attributeFiles: false) : Self.mac
+        }
+        XCTAssertEqual(clashes.map(\.path), ["/disk/pho\u{200E}to"])
+        XCTAssertEqual(stay.count, 2)
+    }
+
+    private static let mac = NameRules(matching: .ignoresCase, attributeFiles: false)
 
     // MARK: - Summary
 
@@ -136,6 +161,11 @@ final class NameClashEngineTests: XCTestCase {
 
     override class func setUp() {
         super.setUp()
+        if let disks = ProcessInfo.processInfo.environment["MACROBO_DISKS"],
+           FileManager.default.fileExists(atPath: disks + "/mnt_cs") {
+            mountPoint = URL(fileURLWithPath: disks + "/mnt_cs")
+            return
+        }
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("macrobo-cs-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         let dmg = base.appendingPathComponent("cs.dmg")
@@ -150,7 +180,7 @@ final class NameClashEngineTests: XCTestCase {
     }
 
     override class func tearDown() {
-        if let mountPoint { _ = run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", mountPoint.path]) }
+        if image != nil, let mountPoint { _ = run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", mountPoint.path]) }
         if let image { try? FileManager.default.removeItem(at: image) }
         super.tearDown()
     }
@@ -202,6 +232,16 @@ final class NameClashEngineTests: XCTestCase {
         write("Die großen Erfolge 4/13 - Heut Nacht oder nie.m4a", "großen 13")
         write("Die Grossen Erfolge 4/05 - Irgendwo Auf Der Welt.m4a", "Grossen 05, longer")
         write("Die Grossen Erfolge 4/13 - Heute Nacht Oder Nie.m4a", "Grossen 13")
+    }
+
+    func testLeftOutNameDoesNotBlockAFileInOtherCapitals() async throws {
+        write("big.mov", "new")
+        write("Big.mov", "much too large")
+        try FileManager.default.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        try Data("older".utf8).write(to: dstDir.appendingPathComponent("big.mov"))
+        let result = try await run { $0.mirror = true; $0.maxFileSize = 5 }
+        XCTAssertEqual(result.filesFailed, 0)
+        XCTAssertEqual(read("big.mov"), "new")
     }
 
     func testCopySkipsClashAndKeepsFirst() async throws {
@@ -271,5 +311,52 @@ final class NameClashEngineTests: XCTestCase {
         XCTAssertTrue(result.nameClashes.isEmpty)
         XCTAssertEqual(read("x.txt"), "lower")
         XCTAssertEqual(read("X.txt"), "upper")
+    }
+
+    func testCapitalsOnlyRenameInMirror() async throws {
+        write("Dir/Song.txt", "same")
+        _ = try await run()
+        try FileManager.default.moveItem(at: srcDir.appendingPathComponent("Dir"), to: srcDir.appendingPathComponent("tmp"))
+        try FileManager.default.moveItem(at: srcDir.appendingPathComponent("tmp/Song.txt"), to: srcDir.appendingPathComponent("tmp/SONG.txt"))
+        try FileManager.default.moveItem(at: srcDir.appendingPathComponent("tmp"), to: srcDir.appendingPathComponent("DIR"))
+        func names() throws -> [String] { try FileManager.default.subpathsOfDirectory(atPath: dstDir.path).sorted() }
+        _ = try await run()
+        XCTAssertEqual(try names(), ["Dir", "Dir/Song.txt"], "a plain copy leaves the name")
+        _ = try await run { $0.mirror = true; $0.dryRun = true }
+        XCTAssertEqual(try names(), ["Dir", "Dir/Song.txt"])
+        let mirror = try await run { $0.mirror = true }
+        XCTAssertEqual(try names(), ["DIR", "DIR/SONG.txt"])
+        XCTAssertEqual(mirror.filesDeleted + mirror.filesCopied, 0)
+    }
+
+    func testOddNamesSurviveMirror() async throws {
+        let odd = ["line\nbreak", "-dash", "🎵 song", "-d/inner\n🎵"]
+        for name in odd { write(name, name) }
+        for move in [false, true] {
+            let result = try await run { if move { $0.moveAll = true } else { $0.mirror = true }; $0.verify = true }
+            XCTAssertEqual(result.filesFailed, 0)
+            XCTAssertEqual(result.filesDeleted, 0)
+            for name in odd { XCTAssertEqual(read(name), name) }
+        }
+    }
+
+    func testFolderDatesAndPermissionsAreRepaired() async throws {
+        write("a/b/f", "x")
+        let date = Date(timeIntervalSince1970: 1_000_000_000)
+        for folder in ["a/b", "a"] {
+            try FileManager.default.setAttributes([.modificationDate: date, .posixPermissions: 0o750], ofItemAtPath: srcDir.appendingPathComponent(folder).path)
+        }
+        func check() throws {
+            for folder in ["a", "a/b"] {
+                let attributes = try FileManager.default.attributesOfItem(atPath: dstDir.appendingPathComponent(folder).path)
+                XCTAssertEqual(attributes[.modificationDate] as? Date, date, folder)
+                XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o750, folder)
+            }
+        }
+        _ = try await run()
+        try check()
+        try FileManager.default.setAttributes([.modificationDate: Date(), .posixPermissions: 0o700], ofItemAtPath: dstDir.appendingPathComponent("a").path)
+        _ = try await run()
+        try check()
     }
 }
