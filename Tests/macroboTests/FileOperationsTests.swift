@@ -470,4 +470,13 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertThrowsError(try FileOperations.markingUnfinished(file.path) { throw POSIXError(.EIO) })
         XCTAssertEqual(FileOperations.modificationDate(at: file), FileOperations.unfinishedDate)
     }
+
+    /// The top folder of an NFS share can belong to another account: it can be written into, but not dated
+    func testFolderOwnedBySomeoneElseKeepsItsDate() throws {
+        let shared = "/private/tmp"  // root's, open to everyone
+        guard geteuid() != 0, FileOperations.info(shared)?.st_uid == 0 else { throw XCTSkip("needs a folder owned by someone else") }
+        var options = CopyOptions(source: tempDir, destination: URL(fileURLWithPath: shared))
+        options.copyExtendedAttributes = false
+        XCTAssertNoThrow(try FileOperations.copyFolderAttributes(from: tempDir.path, to: shared, options: options))
+    }
 }

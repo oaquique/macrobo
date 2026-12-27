@@ -230,7 +230,8 @@ public struct FileOperations {
         if source.st_flags & lockFlags != 0 { unprotect(to) } // set again below
         if options.copyExtendedAttributes { try copyExtendedAttributes(from: input, to: output) }
         if options.keepsPermissions { try check(fchmod(output, source.st_mode & keptModes)) }
-        if options.keepsTimestamps { guard setTimes(source, fd: output) else { throw posixError() } }
+        // Only a folder's owner can date it, and the top of a share often belongs to the server
+        if options.keepsTimestamps { try check(setTimes(source, fd: output) ? 0 : -1, orAlso: EACCES) }
         try restoreProtection(source, input: input, at: to)
     }
 
